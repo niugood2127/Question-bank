@@ -1,0 +1,112 @@
+name: 自动编译签名并发布词库通 APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: '版本号（例如 3.15.0，留空则沿用 AndroidManifest.xml）'
+        required: false
+        default: ''
+      version_code:
+        description: '内部版本整数（例如 37，留空则自动 +1 或沿用配置）'
+        required: false
+        default: ''
+      release_notes:
+        description: '本次更新公告内容（将直接显示在 App 更新弹窗中）'
+        required: false
+        default: '功能优化与体验改进'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 同步版本号
+        id: ver
+        shell: python3 {0}
+        run: |
+          import os, re
+          with open('AndroidManifest.xml', 'r', encoding='utf-8') as f:
+              manifest = f.read()
+          cur_name = re.search(r'android:versionName="([^"]+)"', manifest).group(1)
+          cur_code = int(re.search(r'android:versionCode="(\d+)"', manifest).group(1))
+
+          in_name = "${{ github.event.inputs.version_name }}".strip()
+          in_code = "${{ github.event.inputs.version_code }}".strip()
+          ref_name = os.environ.get('GITHUB_REF_NAME', '')
+          if not in_name and ref_name.startswith('v'):
+              in_name = ref_name[1:]
+
+          ver_name = in_name or cur_name
+          ver_code = int(in_code) if in_code.isdigit() else cur_code
+
+          manifest = re.sub(r'android:versionName="[^"]+"', f'android:versionName="{ver_name}"', manifest)
+          manifest = re.sub(r'android:versionCode="\d+"', f'android:versionCode="{ver_code}"', manifest)
+          with open('AndroidManifest.xml', 'w', encoding='utf-8') as f:
+              f.write(manifest)
+
+          with open('assets/index.html', 'r', encoding='utf-8') as f:
+              html = f.read()
+          html = re.sub(r"const APP_VERSION = '[^']+';", f"const APP_VERSION = '{ver_name}';", html, count=1)
+          with open('assets/index.html', 'w', encoding='utf-8') as f:
+              f.write(html)
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f"version_name={ver_name}\n")
+              out.write(f"version_code={ver_code}\n")
+              out.write(f"tag_name=v{ver_name}\n")
+
+      - name: 编译并签名 APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT/build-tools/34."* | sort -V | tail -n 1)
+          ANDROID_JAR="$SDK_ROOT/platforms/android-34/android.jar"
+
+          mkdir -p build/gen build/obj build/dex
+
+          "$BUILD_TOOLS/aapt2" compile --dir "$PWD/res" -o "$PWD/build/res.zip"
+          "$BUILD_TOOLS/aapt2" link             -o "$PWD/build/unsigned.apk"             -I "$ANDROID_JAR"             --manifest "$PWD/AndroidManifest.xml"             -A "$PWD/assets"             --java "$PWD/build/gen"             "$PWD/build/res.zip"
+
+          javac --release 11             -classpath "$ANDROID_JAR"             -d "$PWD/build/obj"             "$PWD/src/com/cikutong/wordquiz/ApkFileProvider.java"             "$PWD/src/com/cikutong/wordquiz/MainActivity.java"             "$PWD/build/gen/com/cikutong/wordquiz/R.java"
+
+          "$BUILD_TOOLS/d8"             --release             --min-api 21             --lib "$ANDROID_JAR"             --output "$PWD/build/dex"             $(find "$PWD/build/obj" -name '*.class')
+
+          python3 -c "import zipfile; z=zipfile.ZipFile('build/unsigned.apk','a'); z.write('build/dex/classes.dex','classes.dex'); z.close()"
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$PWD/build/unsigned.apk" "$PWD/build/aligned.apk"
+
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$PWD/build/release.keystore"
+
+          APK_OUT="$PWD/build/cikutong_v${{ steps.ver.outputs.version_name }}.apk"
+          "$BUILD_TOOLS/apksigner" sign             --ks "$PWD/build/release.keystore"             --ks-key-alias "$KEYSTORE_ALIAS"             --ks-pass "pass:$KEYSTORE_PASSWORD"             --key-pass "pass:$KEY_PASSWORD"             --out "$APK_OUT"             "$PWD/build/aligned.apk"
+
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK_OUT"
+          rm -f "$PWD/build/release.keystore"
+
+      - name: 自动发布 GitHub Release（触发 App 在线更新）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag_name }}
+          name: 词库通 ${{ steps.ver.outputs.tag_name }}
+          body: ${{ github.event.inputs.release_notes || '词库通新版本发布，支持应用内一键覆盖更新。' }}
+          files: build/cikutong_v${{ steps.ver.outputs.version_name }}.apk
